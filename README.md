@@ -1,31 +1,32 @@
-# Persona Studio
+# Data Web Scraper / Persona Studio
 
-A small, privacy-first professional profile builder. It creates a source-backed profile draft from text the user provides, for their own profile or a profile created with the subject's consent.
+Interview research from public web sources. Enter a person's name plus optional context and interview topic; the app searches public indexed pages and returns source titles, excerpts, dates, and links.
 
-## What it does
+## Scope
 
-- Accepts user-entered name, optional role, professional text, and optional source links.
-- Produces a concise draft with source references, entirely in the browser.
-- Includes a synthetic sample profile for a quick walkthrough.
+- Researches public web pages and public search-index results.
+- Keeps source URLs next to every result so identity and claims can be checked.
+- Does not log in, bypass access controls, or crawl private pages.
+- Intended for interview preparation. It does not infer sensitive traits or build a psychological assessment.
 
-## Data and scope
-
-Persona Studio does not search by name, scrape LinkedIn or other social networks, fetch URLs, correlate identities, infer sensitive traits, or send/store submitted data. Links are displayed as citations only. The profile is a writing aid, not a personality assessment.
+The original Revel8 repository's public web retrieval idea informed this version. Its social-engineering contact, targeting, and credential-simulation code was not carried over.
 
 ## Run locally
 
-Open `public/index.html` in a browser, or run a static server:
+Set `EXA_API_KEY` from your Exa account (see [Exa Search API](https://docs.exa.ai/reference/search)). Then run with Vercel's local runtime:
 
 ```sh
-python3 -m http.server 8000 --directory public
+cp .env.example .env.local
+# Put your key in .env.local
+npx vercel dev
 ```
 
-Then visit `http://localhost:8000`.
+Open the local URL shown by Vercel. The key stays server-side and must never be placed in frontend code.
 
-## Deploy
+## Vercel
 
-This is a static site and deploys directly to Vercel. Import the GitHub repository in Vercel; no build command or environment variables are required. `vercel.json` adds basic browser security headers.
+The project is linked to the GitHub repository `MarcZem/data-web-scraper`. Add `EXA_API_KEY` in **Project Settings → Environment Variables** for Production, Preview, and Development, then redeploy. The static UI and `/api/research` serverless function deploy together.
 
-## License
+## Search implementation
 
-Add a license before redistributing.
+Each request makes three Exa Search API requests with highlights and merges duplicate URLs. Search results are limited to five per query before deduplication. No fetched results are persisted by this app.
