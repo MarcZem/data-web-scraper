@@ -1,26 +1,128 @@
 const SOCIAL_WALL = /agree\s*&?\s*join linkedin|join linkedin|sign in to continue|log in to continue|login to view|please log in/i;
+const CONTEXT_STOP = new Set("the and for with from at in on of inc llc company role und von der die das den dem des im am an bei mit fur zu zum zur aus nach uber".split(" "));
+const MAX_SUMMARIES = 32;
+const { createHash } = require("crypto");
 
-function cleanResult(item, channel) {
-  const rawText = Array.isArray(item.highlights)
-    ? item.highlights.join(" ")
-    : (item.text || "");
-  const text = rawText
+function fold(value) {
+  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+function words(value) { return fold(value).match(/[\p{L}\p{N}]+/gu) || []; }
+function matchingName(name, haystack) {
+  const parts = words(name);
+  if (parts.length < 2) return false;
+  const body = new Set(words(haystack));
+  return body.has(parts[0]) && body.has(parts[parts.length - 1]);
+}
+function contextMatch(context, haystack) {
+  const tokens = [...new Set(words(context).filter((word) => word.length > 2 && !CONTEXT_STOP.has(word)))];
+  if (!tokens.length) return { matched: false, ratio: 0 };
+  const body = new Set(words(haystack));
+  const count = tokens.filter((word) => body.has(word)).length;
+  return { matched: count >= Math.min(2, tokens.length), ratio: count / tokens.length };
+}
+function sanitize(value) {
+  return String(value || "")
     .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[E-Mail ausgeblendet]")
     .replace(/(?<!\d)(?:\+\d{1,3}[\s.-]?)?\(?\d{2,5}\)?[\s.-](?:\d[\s.-]?){6,10}\d(?!\d)/g, "[Telefonnummer ausgeblendet]")
     .replace(/\b\d{1,5}\s+[\p{L}][\p{L} .'-]{1,35}\s(?:Street|St\.|Road|Rd\.|Straße|Strasse|Weg|Allee)\b/giu, "[Adresse ausgeblendet]")
-    .replace(/\b[\p{L}][\p{L} .'-]{1,35}\s(?:Straße|Strasse|Weg|Allee)\s+\d{1,5}\b/giu, "[Adresse ausgeblendet]");
-  if (!item.url || !text || SOCIAL_WALL.test(text)) return null;
-  let parsed;
-  try { parsed = new URL(item.url); } catch { return null; }
-  if (!/^https?:$/.test(parsed.protocol)) return null;
-  return {
-    title: String(item.title || parsed.hostname).slice(0, 240),
-    url: parsed.href,
-    domain: parsed.hostname.replace(/^www\./, ""),
-    publishedDate: item.publishedDate || null,
-    excerpt: text.replace(/\s+/g, " ").trim().slice(0, 1200),
-    channel,
-  };
+    .replace(/\b[\p{L}][\p{L} .'-]{1,35}\s(?:Straße|Strasse|Weg|Allee)\s+\d{1,5}\b/giu, "[Adresse ausgeblendet]")
+    .replace(/\s+/g, " ").trim();
+}
+function fallbackSummary(highlights, fullText, name) {
+  const raw = [...(Array.isArray(highlights) ? highlights : []), fullText || ""].join(" ");
+  const clean = sanitize(raw.replace(/[#*_|>]/g, " "));
+  const sentences = clean.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length > 45);
+  return sentences.slice(0, 2).join(" ").slice(0, 620) || "Öffentliche Quelle mit Namensbezug zu " + name + "; bitte Originalseite prüfen.";
+}
+function canonicalUrl(value) {
+  try { const url = new URL(value); url.hash = ""; url.search = ""; return url.href.replace(/\/$/, ""); }
+  catch { return ""; }
+}
+function searchPlan(name, context, focus) {
+  const quoted = '"' + name.replace(/["\\]/g, " ").trim() + '"';
+  const anchor = [quoted, context, focus].filter(Boolean).join(" ");
+  return [
+    { channel: "Personenprofile", query: anchor + " official biography profile current role", category: "people", numResults: 8 },
+    { channel: "Persönliche Websites", query: anchor + " personal website about biography projects", category: "personal site", numResults: 4 },
+    { channel: "LinkedIn", query: anchor + " public profile and posts", includeDomains: ["linkedin.com"], numResults: 4 },
+    { channel: "Instagram, Facebook, TikTok & Threads", query: anchor + " publicly shared posts interests", includeDomains: ["instagram.com", "facebook.com", "tiktok.com", "threads.net"], numResults: 4 },
+    { channel: "X, Bluesky & Mastodon", query: anchor + " public posts profile", includeDomains: ["x.com", "twitter.com", "bsky.app"], numResults: 4 },
+    { channel: "YouTube & Video", query: anchor + " public interview talk videos", includeDomains: ["youtube.com", "youtu.be", "vimeo.com"], numResults: 4 },
+    { channel: "Podcasts", query: anchor + " podcast interview episode", includeDomains: ["spotify.com", "podcasts.apple.com", "podbean.com", "buzzsprout.com"], numResults: 4 },
+    { channel: "News & Interviews", query: anchor + " interview news article public statements", category: "news", numResults: 4 },
+    { channel: "Fachbeiträge & Veröffentlichungen", query: anchor + " articles publications research writing", category: "publication", numResults: 4 },
+    { channel: "Reddit & öffentliche Foren", query: anchor + " public discussions posts", includeDomains: ["reddit.com", "news.ycombinator.com", "medium.com", "substack.com"], numResults: 4 },
+    { channel: "GitHub & öffentliche Projekte", query: anchor + " public projects repositories", includeDomains: ["github.com"], numResults: 4 },
+    { channel: "Mastodon & offene Webquellen", query: anchor + " Mastodon public profile posts events talks", numResults: 4 },
+  ];
+}
+
+async function exaSearch(plan, name, context) {
+  const response = await fetch("https://api.exa.ai/search", {
+    method: "POST",
+    headers: { "x-api-key": process.env.EXA_API_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: plan.query,
+      type: "auto",
+      category: plan.category,
+      includeDomains: plan.includeDomains,
+      numResults: plan.numResults,
+      contents: { highlights: true, text: { maxCharacters: 1800 } },
+      objective: "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.",
+    }),
+    signal: AbortSignal.timeout(25000),
+  });
+  if (!response.ok) throw new Error("search_" + response.status);
+  const data = await response.json();
+  return (data.results || []).map((item) => {
+    const url = canonicalUrl(item.url);
+    const excerptRaw = (Array.isArray(item.highlights) ? item.highlights.join(" ") : "") || item.text || "";
+    const searchable = [item.title, item.author, url, excerptRaw, item.text].join(" ");
+    if (!url || !excerptRaw || SOCIAL_WALL.test(searchable) || !matchingName(name, searchable)) return null;
+    const ctx = contextMatch(context, searchable);
+    return {
+      id: createHash("sha1").update(url).digest("hex").slice(0, 12),
+      title: String(item.title || new URL(url).hostname).slice(0, 240),
+      url,
+      domain: new URL(url).hostname.replace(/^www\./, ""),
+      publishedDate: item.publishedDate || null,
+      excerpt: sanitize(excerptRaw).slice(0, 1100),
+      summary: "",
+      channel: plan.channel,
+      contextMatch: ctx.matched,
+      contextRatio: ctx.ratio,
+      author: String(item.author || "").slice(0, 160),
+      _rank: Number(item.score || 0),
+      _text: item.text || "",
+    };
+  }).filter(Boolean);
+}
+
+async function summarizeSources(sources, name, context, focus) {
+  if (!sources.length) return;
+  const urls = sources.map((source) => source.url);
+  const task = "Write a concise 1-2 sentence summary for each page about " + name + ". " +
+    (context ? "Only treat it as the intended person when it supports this context: " + context + "." : "The identity has not been disambiguated with extra context.") +
+    " Keep only explicit facts useful for preparing a respectful interview, including publicly stated interests, projects, writing, talks, and work. " +
+    (focus ? "Give extra weight to relevance for: " + focus + "." : "") +
+    " Do not infer personality or repeat personal contact details, home addresses, health, family, or other sensitive private information. If the page does not clearly refer to this person, say so plainly.";
+  try {
+    const response = await fetch("https://api.exa.ai/contents", {
+      method: "POST",
+      headers: { "x-api-key": process.env.EXA_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ urls, summary: { query: task } }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    const summaries = new Map((data.results || []).map((item) => [canonicalUrl(item.url), sanitize(item.summary || "")]));
+    for (const source of sources) source.summary = summaries.get(source.url) || "";
+  } catch { /* use grounded excerpts as fallback */ }
+  for (const source of sources) {
+    if (!source.summary) source.summary = fallbackSummary([source.excerpt], source._text, name);
+    delete source._text;
+    delete source._rank;
+  }
 }
 
 module.exports = async function handler(req, res) {
@@ -29,43 +131,41 @@ module.exports = async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Nur POST ist erlaubt." });
   if (!process.env.EXA_API_KEY) return res.status(503).json({ error: "Websuche ist noch nicht konfiguriert. EXA_API_KEY fehlt in den Vercel-Umgebungsvariablen." });
   const { name, context = "", focus = "" } = req.body || {};
-  if (typeof name !== "string" || name.trim().length < 2 || name.length > 120) {
-    return res.status(400).json({ error: "Bitte gib einen Namen mit mindestens zwei Zeichen ein." });
+  if (typeof name !== "string" || name.trim().length > 120 || words(name).length < 2) {
+    return res.status(400).json({ error: "Bitte Vor- und Nachnamen eingeben (z. B. Alex Beispiel)." });
   }
+  const cleanName = name.trim().replace(/\s+/g, " ");
   const safeContext = typeof context === "string" ? context.trim().slice(0, 180) : "";
   const safeFocus = typeof focus === "string" ? focus.trim().slice(0, 180) : "";
-  const subject = [name.trim(), safeContext].filter(Boolean).join(" ");
-  const queries = [
-    { channel: "Web & Profile", query: `${subject} public biography profile personal website` },
-    { channel: "LinkedIn & berufliche Profile", query: `${subject} public LinkedIn profile and posts` },
-    { channel: "Öffentliche Social Posts", query: `${subject} public posts on Instagram Facebook TikTok X Twitter Threads Bluesky Mastodon` },
-    { channel: "YouTube & Podcasts", query: `${subject} YouTube videos podcast interviews talks` },
-    { channel: "News, Blogs & Interviews", query: `${subject} interview article news blog public views projects` },
-    { channel: "Reddit & öffentliche Foren", query: `${subject} public Reddit forum posts comments` },
-    { channel: "GitHub & öffentliche Projekte", query: `${subject} GitHub public profile repositories projects` },
-  ];
+  const plan = searchPlan(cleanName, safeContext, safeFocus);
   try {
-    const batches = await Promise.all(queries.map(async ({ channel, query }) => {
-      const response = await fetch("https://api.exa.ai/search", {
-        method: "POST",
-        headers: { "x-api-key": process.env.EXA_API_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify({ query, type: "auto", numResults: 4, contents: { highlights: true } }),
-        signal: AbortSignal.timeout(25000),
-      });
-      if (!response.ok) throw new Error(`search_${response.status}`);
-      const data = await response.json();
-      return (data.results || []).map((item) => cleanResult(item, channel)).filter(Boolean);
-    }));
-    const seen = new Set();
-    const sources = batches.flat().filter((item) => {
-      if (seen.has(item.url)) return false;
-      seen.add(item.url);
-      return true;
-    }).slice(0, 24);
-    return res.status(200).json({ name: name.trim(), context: safeContext, focus: safeFocus, channels: queries.map((query) => query.channel), sources, searchedAt: new Date().toISOString() });
+    const batches = await Promise.all(plan.map((item) => exaSearch(item, cleanName, safeContext)));
+    const candidates = [...new Map(batches.flat().map((source) => [source.url, source])).values()];
+    const matchingContext = safeContext ? candidates.filter((source) => source.contextMatch) : candidates;
+    const sources = matchingContext
+      .sort((a, b) => Number(b.contextMatch) - Number(a.contextMatch) || b.contextRatio - a.contextRatio || b._rank - a._rank)
+      .slice(0, MAX_SUMMARIES);
+    await summarizeSources(sources, cleanName, safeContext, safeFocus);
+    const domains = new Set(sources.map((source) => source.domain));
+    const status = !safeContext ? (sources.length >= 12 && domains.size >= 7 ? "ambiguous" : "context_missing")
+      : sources.length >= 3 && domains.size >= 2 ? "confirmed" : sources.length ? "partial" : candidates.length ? "context_mismatch" : "no_exact_match";
+    const message = status === "confirmed" ? "Vor- und Nachname sowie der angegebene Kontext werden von mehreren Quellen gestützt."
+      : status === "partial" ? "Name und Kontext passen zu einigen Treffern, aber die Quellenlage ist noch dünn. Bitte Identität anhand der Quellen prüfen."
+      : status === "context_mismatch" ? "Es gibt Treffer mit genau diesem Namen, aber sie stützen den angegebenen Kontext nicht. Die Treffer werden deshalb ausgeblendet."
+      : status === "no_exact_match" ? "Keine Quelle bestätigt Vor- und Nachnamen gemeinsam. Bitte Schreibweise und Kontext prüfen."
+      : status === "ambiguous" ? "Viele Personen-Treffer passen zum Namen. Ohne Unternehmen, Stadt oder Rolle lässt sich die richtige Person nicht zuverlässig auswählen."
+      : "Vor- und Nachname passen, aber ohne Unternehmen, Stadt oder Rolle ist die Person noch nicht disambiguiert.";
+    return res.status(200).json({
+      name: cleanName,
+      context: safeContext,
+      focus: safeFocus,
+      identity: { status, message, exactNameMatches: candidates.length, contextMatched: sources.length, domainsChecked: domains.size, contextRequired: !safeContext && (status === "ambiguous" || candidates.length > 0) },
+      channels: plan.map((item) => item.channel),
+      sources,
+      searchedAt: new Date().toISOString(),
+    });
   } catch (error) {
-    const message = String(error?.message || "");
-    const status = message.match(/^search_(\d{3})$/)?.[1];
+    const status = String(error?.message || "").match(/^search_(\d{3})$/)?.[1];
     return res.status(502).json({ error: status === "429" ? "Die Websuche ist gerade ausgelastet. Bitte versuche es später erneut." : "Websuche fehlgeschlagen. Prüfe den API-Schlüssel und versuche es erneut." });
   }
 }

@@ -1,28 +1,18 @@
 # Data Web Scraper / Persona Studio
 
-An interview-research briefing tool. Enter a person's name and optional identifying context; the app searches publicly indexed sources and shows excerpts with direct source links.
+An interview-research briefing tool. Enter a person's full name and an optional identifying context; the app searches public web sources, verifies first/last-name and context matches, and returns concise source summaries with links.
 
 ## Public channels searched
 
-One request fans out to seven focused Exa web searches, covering:
+Each run fans out to twelve focused Exa searches, covering people profiles, personal websites, LinkedIn, public Instagram/Facebook/TikTok/Threads/X/Bluesky/Mastodon pages, YouTube/video, podcasts, news/interviews, publications, Reddit/forums, and GitHub/projects. Search coverage depends on what Exa has indexed.
 
-- General web profiles and personal websites
-- Public LinkedIn profiles and posts
-- Publicly indexed Instagram, Facebook, TikTok, X/Twitter, Threads, Bluesky, and Mastodon posts
-- YouTube videos, podcasts, and talks
-- News, blogs, articles, and interviews
-- Reddit and public forums
-- GitHub profiles, repositories, and projects
+Exact first/last-name matches are required. If context is provided, a source must also support at least one or two distinctive context terms to appear in the results. Without context, matches are marked unverified; common names should include a company, city, or role. Source summaries are generated for relevant pages and every summary links to its source.
 
-Search coverage depends on what the provider has indexed. Pages behind logins or access controls are not opened or bypassed. Sources and excerpts are shown so the user can verify identity and context. This is a research aid, not a complete record of a person.
-
-## Scope
-
-The original Revel8 public-web retrieval pattern informed this version. Its social-engineering contact, targeting, and credential-simulation code was not carried over. This app is for interview preparation and summarizes public information people or publishers have shared. It does not collect private contact or home details, infer sensitive traits, assess personality, or store research results.
+Pages behind logins or access controls are not opened or bypassed. The tool does not infer sensitive traits or build a psychological assessment.
 
 ## Run locally
 
-Set `EXA_API_KEY` from your Exa account (see [Exa Search API](https://docs.exa.ai/reference/search)) and run the Vercel development server:
+Set `EXA_API_KEY` from your Exa account and run the Vercel development server:
 
 ```sh
 cp .env.example .env.local
@@ -34,6 +24,6 @@ Open the local URL shown by Vercel. The API key remains server-side and must not
 
 ## Vercel
 
-The GitHub repository is `MarcZem/data-web-scraper`. Add `EXA_API_KEY` in **Project Settings → Environment Variables** for Production, Preview, and Development, then redeploy. The static UI and `/api/research` serverless function deploy together.
+The GitHub repository is `MarcZem/data-web-scraper`. Set `EXA_API_KEY` under Project Settings → Environment Variables for Production, Preview, and Development. The static UI and `/api/research` serverless function deploy together.
 
-Each research run submits seven focused queries and returns up to four results per query before deduplication (maximum 24 unique results). Provider pricing and indexing limits apply. The app does not persist results.
+Each run makes twelve Exa Search requests and requests summaries for up to 32 identity-matched pages. Actual usage depends on returned results and Exa's current pricing. The app does not persist research results.
