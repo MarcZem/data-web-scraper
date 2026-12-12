@@ -1,9 +1,14 @@
 const SOCIAL_WALL = /agree\s*&?\s*join linkedin|join linkedin|sign in to continue|log in to continue|login to view|please log in/i;
 
 function cleanResult(item, channel) {
-  const text = Array.isArray(item.highlights)
+  const rawText = Array.isArray(item.highlights)
     ? item.highlights.join(" ")
     : (item.text || "");
+  const text = rawText
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[E-Mail ausgeblendet]")
+    .replace(/(?:\+?\d[\d ()/.-]{7,}\d)/g, "[Telefonnummer ausgeblendet]")
+    .replace(/\b\d{1,5}\s+[\p{L}][\p{L} .'-]{1,35}\s(?:Street|St\.|Road|Rd\.|Straße|Strasse|Weg|Allee)\b/giu, "[Adresse ausgeblendet]")
+    .replace(/\b[\p{L}][\p{L} .'-]{1,35}\s(?:Straße|Strasse|Weg|Allee)\s+\d{1,5}\b/giu, "[Adresse ausgeblendet]");
   if (!item.url || !text || SOCIAL_WALL.test(text)) return null;
   let parsed;
   try { parsed = new URL(item.url); } catch { return null; }
@@ -33,7 +38,7 @@ module.exports = async function handler(req, res) {
   const queries = [
     { channel: "Web & Profile", query: `${subject} public biography profile personal website` },
     { channel: "LinkedIn & berufliche Profile", query: `${subject} public LinkedIn profile and posts` },
-    { channel: "Öffentliche Social Posts", query: `${subject} public posts on Instagram Facebook TikTok X Twitter Threads` },
+    { channel: "Öffentliche Social Posts", query: `${subject} public posts on Instagram Facebook TikTok X Twitter Threads Bluesky Mastodon` },
     { channel: "YouTube & Podcasts", query: `${subject} YouTube videos podcast interviews talks` },
     { channel: "News, Blogs & Interviews", query: `${subject} interview article news blog public views projects` },
     { channel: "Reddit & öffentliche Foren", query: `${subject} public Reddit forum posts comments` },
