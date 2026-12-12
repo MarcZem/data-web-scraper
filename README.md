@@ -10,6 +10,8 @@ The first and last name must occur close together and in order within one source
 
 Pages behind logins or access controls are not opened or bypassed. The tool does not infer sensitive traits or build a psychological assessment.
 
+When a context-matched public profile exposes an image on its own domain (or LinkedIn's image CDN), the briefing can show that image with a link back to the profile. It may also show role-based organizational mailboxes such as `press@` or `info@` when the address is published on a directly matched profile page and uses that organization's domain. It does not collect dates of birth, personal email addresses, phone numbers, or residential addresses.
+
 ## Local checks
 
 Run the deterministic mocked search and ranking checks without using Exa credits:

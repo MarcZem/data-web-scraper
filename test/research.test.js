@@ -10,6 +10,8 @@ const {
   mergeSources,
   followupEntities,
   buildFactEvidence,
+  officialImageUrl,
+  roleBasedEmail,
 } = handler._internals;
 
 test("full-name match requires both names close together and in order", () => {
@@ -27,6 +29,15 @@ test("context matching distinguishes corroboration from one-word overlap", () =>
 test("URL canonicalization keeps content IDs but removes tracking parameters", () => {
   assert.equal(canonicalUrl("https://example.com/post?id=42&utm_source=search#top"), "https://example.com/post?id=42");
   assert.equal(registrableDomain("https://news.example.co.uk/article"), "example.co.uk");
+});
+
+test("profile assets are restricted to official images and role-based work mailboxes", () => {
+  assert.equal(officialImageUrl("https://media.licdn.com/profile.jpg", "https://linkedin.com/in/mira"), "https://media.licdn.com/profile.jpg");
+  assert.equal(officialImageUrl("https://unrelated.example/photo.jpg", "https://linkedin.com/in/mira"), "");
+  assert.equal(officialImageUrl("http://company.example/photo.jpg", "https://company.example/about"), "");
+  assert.equal(roleBasedEmail("Contact: info@company.example", "company.example"), "info@company.example");
+  assert.equal(roleBasedEmail("Mira: mira@company.example", "company.example"), "");
+  assert.equal(roleBasedEmail("Contact: info@gmail.com", "company.example"), "");
 });
 
 test("ranking and deduplication prefer context-confirmed direct sources", () => {
@@ -91,6 +102,7 @@ test("handler adaptively finds a direct LinkedIn profile and verifies it from pa
           url: linkedinUrl,
           title: "Mira Sample | LinkedIn",
           highlights: ["Public profile and education history."],
+          image: "https://media.licdn.com/profile/mira.jpg",
           score: 0.7,
         }] });
       }
@@ -136,6 +148,7 @@ test("handler adaptively finds a direct LinkedIn profile and verifies it from pa
   assert.equal(response.body.identity.status, "likely");
   assert.equal(response.body.identity.directContextMatches, 1);
   assert.equal(response.body.sources.some((source) => source.url === linkedinUrl && source.contextVerified), true);
+  assert.equal(response.body.profileAssets.portrait.url, "https://media.licdn.com/profile/mira.jpg");
   assert.equal(response.body.sources.some((source) => source.url === projectUrl && source.entityMatch), true);
   assert.equal(response.body.facts.some((fact) => fact.reliability === "single-source" && fact.sources.some((source) => source.url === schoolUrl)), true);
   assert.equal(response.body.channels.includes("LinkedIn"), true);

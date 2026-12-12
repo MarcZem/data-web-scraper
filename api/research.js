@@ -64,6 +64,28 @@ function registrableDomain(value) {
   const lastTwo = labels.slice(-2).join(".");
   return labels.slice(-(compoundSuffixes.has(lastTwo) ? 3 : 2)).join(".");
 }
+function officialImageUrl(value, pageUrl) {
+  try {
+    const image = new URL(value);
+    const page = new URL(pageUrl);
+    if (image.protocol !== "https:") return "";
+    const imageDomain = registrableDomain(image.href);
+    const pageDomain = registrableDomain(page.href);
+    if (imageDomain !== pageDomain && !(pageDomain === "linkedin.com" && imageDomain === "licdn.com")) return "";
+    return image.href;
+  } catch { return ""; }
+}
+function roleBasedEmail(text, sourceDomain) {
+  const allowedLocalParts = new Set(["info", "contact", "press", "media", "office", "hello", "team", "communications", "sekretariat"]);
+  const publicMailboxDomains = new Set(["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com", "gmx.de", "gmx.com", "web.de"]);
+  const matches = String(text || "").match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g) || [];
+  for (const candidate of matches) {
+    const [local, host] = candidate.toLowerCase().split("@");
+    if (!allowedLocalParts.has(local) || publicMailboxDomains.has(host)) continue;
+    try { if (registrableDomain("https://" + host) === sourceDomain) return candidate; } catch { /* ignore malformed addresses */ }
+  }
+  return "";
+}
 function sourceScore(source) {
   const channelBoost = source.channel === "Personenprofile" || source.channel === "Persönliche Websites" ? 1.5
     : source.channel === "LinkedIn" || source.channel === "Fachbeiträge & Veröffentlichungen" ? 1.2
@@ -216,6 +238,9 @@ async function exaSearch(plan, name, context) {
       directSubjectMatch,
       followupEntity: plan.entity || "",
       entityMatch: Boolean(plan.entity && matchingPhrase(plan.entity, searchable)),
+      imageUrl: item.image ? officialImageUrl(item.image, url) : "",
+      _workContactCandidate: directSubjectMatch && ["Personenprofile", "Persönliche Websites", "LinkedIn"].includes(plan.channel)
+        ? roleBasedEmail(searchable, registrableDomain(url)) : "",
       contextVerified: ctx.matched,
       contextUnverified: false,
       author: String(item.author || "").slice(0, 160),
@@ -268,7 +293,12 @@ async function summarizeSources(sources, name, context, focus) {
       source.contextRatio = Math.max(source.contextRatio, pageMatch.ratio);
       source.contextVerified = pageMatch.matched;
       source.contextUnverified = !pageMatch.partial;
+      if (!pageMatch.matched) source.imageUrl = "";
+      source.publicWorkContact = pageMatch.matched ? source._workContactCandidate : "";
+    } else {
+      source.imageUrl = "";
     }
+    delete source._workContactCandidate;
     delete source._text;
     delete source._rank;
   }
@@ -335,6 +365,11 @@ module.exports = async function handler(req, res) {
       : status === "no_exact_match" ? "Keine Quelle bestätigt Vor- und Nachnamen gemeinsam. Bitte Schreibweise und Kontext prüfen."
       : status === "ambiguous" ? "Viele Personen-Treffer passen zum Namen. Ohne Unternehmen, Stadt oder Rolle lässt sich die richtige Person nicht zuverlässig auswählen."
       : "Vor- und Nachname passen, aber ohne Unternehmen, Stadt oder Rolle ist die Person noch nicht disambiguiert.";
+    const portraitSource = ["confirmed", "likely"].includes(status)
+      ? sources.find((source) => source.directSubjectMatch && source.contextVerified && source.imageUrl && ["LinkedIn", "Personenprofile", "Persönliche Websites"].includes(source.channel))
+      : null;
+    const publicContacts = sources.filter((source) => source.publicWorkContact && source.contextVerified)
+      .map((source) => ({ email: source.publicWorkContact, label: "Öffentliche berufliche Kontaktstelle", domain: source.domain, sourceId: source.id, url: source.url }));
     return res.status(200).json({
       name: cleanName,
       context: safeContext,
@@ -343,6 +378,10 @@ module.exports = async function handler(req, res) {
       channels: [...new Set(searchedPlan.map((item) => item.channel))],
       sources,
       facts: buildFactEvidence(sources, safeContext),
+      profileAssets: {
+        portrait: portraitSource ? { url: portraitSource.imageUrl, sourceId: portraitSource.id, sourceUrl: portraitSource.url, label: "Bild auf der zugeordneten Profilseite" } : null,
+        professionalContacts: publicContacts,
+      },
       searchedAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -362,4 +401,6 @@ module.exports._internals = {
   followupEntities,
   followupSearchPlan,
   buildFactEvidence,
+  officialImageUrl,
+  roleBasedEmail,
 };
