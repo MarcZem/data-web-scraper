@@ -1,6 +1,6 @@
 const SOCIAL_WALL = /agree\s*&?\s*join linkedin|join linkedin|sign in to continue|log in to continue|login to view|please log in/i;
 
-function cleanResult(item, topic) {
+function cleanResult(item, channel) {
   const text = Array.isArray(item.highlights)
     ? item.highlights.join(" ")
     : (item.text || "");
@@ -14,11 +14,11 @@ function cleanResult(item, topic) {
     domain: parsed.hostname.replace(/^www\./, ""),
     publishedDate: item.publishedDate || null,
     excerpt: text.replace(/\s+/g, " ").trim().slice(0, 1200),
-    topic,
+    channel,
   };
 }
 
-export default async function handler(req, res) {
+module.exports = async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   if (req.method !== "POST") return res.status(405).json({ error: "Nur POST ist erlaubt." });
@@ -31,29 +31,33 @@ export default async function handler(req, res) {
   const safeFocus = typeof focus === "string" ? focus.trim().slice(0, 180) : "";
   const subject = [name.trim(), safeContext].filter(Boolean).join(" ");
   const queries = [
-    { topic: "Profil & öffentliche Auftritte", query: `${subject} biography profile public interviews talks podcast` },
-    { topic: "Projekte, Beiträge & Interessen", query: `${subject} projects writing publications public interests community` },
-    { topic: safeFocus ? `Zum Gesprächsthema: ${safeFocus}` : "Weitere öffentliche Hinweise", query: `${subject} ${safeFocus || "articles events projects public posts"}` },
+    { channel: "Web & Profile", query: `${subject} public biography profile personal website` },
+    { channel: "LinkedIn & berufliche Profile", query: `${subject} public LinkedIn profile and posts` },
+    { channel: "Öffentliche Social Posts", query: `${subject} public posts on Instagram Facebook TikTok X Twitter Threads` },
+    { channel: "YouTube & Podcasts", query: `${subject} YouTube videos podcast interviews talks` },
+    { channel: "News, Blogs & Interviews", query: `${subject} interview article news blog public views projects` },
+    { channel: "Reddit & öffentliche Foren", query: `${subject} public Reddit forum posts comments` },
+    { channel: "GitHub & öffentliche Projekte", query: `${subject} GitHub public profile repositories projects` },
   ];
   try {
-    const batches = await Promise.all(queries.map(async ({ topic, query }) => {
+    const batches = await Promise.all(queries.map(async ({ channel, query }) => {
       const response = await fetch("https://api.exa.ai/search", {
         method: "POST",
         headers: { "x-api-key": process.env.EXA_API_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify({ query, type: "auto", numResults: 5, contents: { highlights: true } }),
+        body: JSON.stringify({ query, type: "auto", numResults: 4, contents: { highlights: true } }),
         signal: AbortSignal.timeout(25000),
       });
       if (!response.ok) throw new Error(`search_${response.status}`);
       const data = await response.json();
-      return (data.results || []).map((item) => cleanResult(item, topic)).filter(Boolean);
+      return (data.results || []).map((item) => cleanResult(item, channel)).filter(Boolean);
     }));
     const seen = new Set();
     const sources = batches.flat().filter((item) => {
       if (seen.has(item.url)) return false;
       seen.add(item.url);
       return true;
-    }).slice(0, 12);
-    return res.status(200).json({ name: name.trim(), context: safeContext, focus: safeFocus, sources, searchedAt: new Date().toISOString() });
+    }).slice(0, 24);
+    return res.status(200).json({ name: name.trim(), context: safeContext, focus: safeFocus, channels: queries.map((query) => query.channel), sources, searchedAt: new Date().toISOString() });
   } catch (error) {
     const message = String(error?.message || "");
     const status = message.match(/^search_(\d{3})$/)?.[1];
