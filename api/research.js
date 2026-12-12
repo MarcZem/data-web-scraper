@@ -56,6 +56,18 @@ function searchPlan(name, context, focus) {
     { channel: "Mastodon & offene Webquellen", query: anchor + " Mastodon public profile posts events talks", numResults: 4 },
   ];
 }
+function followupSearchPlan(name, context) {
+  if (!context) return [];
+  const quotedName = '"' + name.replace(/["\\]/g, " ").trim() + '"';
+  const quotedContext = '"' + context.replace(/["\\]/g, " ").trim() + '"';
+  // Only spend extra searches when the broad pass could not find a direct profile.
+  // The short exact-name query catches profiles whose indexed snippet omits school/company.
+  return [
+    { channel: "LinkedIn", query: quotedName + " " + quotedContext + " profile", includeDomains: ["linkedin.com"], numResults: 8, followup: true },
+    { channel: "LinkedIn", query: quotedName + " public profile education experience", includeDomains: ["linkedin.com"], numResults: 6, followup: true },
+    { channel: "Personenprofile", query: quotedName + " " + quotedContext + " profile biography", category: "people", numResults: 6, followup: true },
+  ];
+}
 
 async function exaSearch(plan, name, context) {
   let response;
@@ -70,7 +82,7 @@ async function exaSearch(plan, name, context) {
         includeDomains: plan.includeDomains,
         numResults: plan.numResults,
         contents: { highlights: true, text: { maxCharacters: 1800 } },
-        objective: "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.",
+        objective: "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. " + (plan.followup ? "Do not discard a direct profile merely because the search snippet omits the context; return it for page-level verification. " : "") + "Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.",
       }),
       signal: AbortSignal.timeout(25000),
     });
@@ -99,6 +111,8 @@ async function exaSearch(plan, name, context) {
       contextPartial: ctx.partial,
       contextRatio: ctx.ratio,
       directSubjectMatch,
+      contextVerified: ctx.matched,
+      contextUnverified: false,
       author: String(item.author || "").slice(0, 160),
       _rank: Number(item.score || 0),
       _text: item.text || "",
@@ -142,6 +156,14 @@ async function summarizeSources(sources, name, context, focus) {
   } catch { /* use grounded excerpts as fallback */ }
   for (const source of sources) {
     if (!source.summary) source.summary = fallbackSummary([source.excerpt], source._text, name);
+    if (context) {
+      const pageMatch = contextMatch(context, [source.excerpt, source.summary].join(" "));
+      source.contextMatch = pageMatch.matched;
+      source.contextPartial = pageMatch.partial;
+      source.contextRatio = Math.max(source.contextRatio, pageMatch.ratio);
+      source.contextVerified = pageMatch.matched;
+      source.contextUnverified = !pageMatch.partial;
+    }
     delete source._text;
     delete source._rank;
   }
@@ -161,21 +183,35 @@ module.exports = async function handler(req, res) {
   const safeFocus = typeof focus === "string" ? focus.trim().slice(0, 180) : "";
   const plan = searchPlan(cleanName, safeContext, safeFocus);
   try {
+    let searchedPlan = plan;
     const batches = await mapWithConcurrency(plan, 5, (item) => exaSearch(item, cleanName, safeContext));
-    const candidates = [...new Map(batches.flat().map((source) => [source.url, source])).values()];
-    const matchingContext = safeContext ? candidates.filter((source) => source.contextPartial) : candidates;
+    let candidates = [...new Map(batches.flat().map((source) => [source.url, source])).values()];
+    if (safeContext && !candidates.some((source) => source.directSubjectMatch && source.domain === "linkedin.com")) {
+      const followups = followupSearchPlan(cleanName, safeContext);
+      const extra = await mapWithConcurrency(followups, 3, (item) => exaSearch(item, cleanName, safeContext));
+      searchedPlan = [...plan, ...followups];
+      candidates = [...new Map([...candidates, ...extra.flat()].map((source) => [source.url, source])).values()];
+    }
+    const matchingContext = safeContext ? candidates.filter((source) =>
+      source.contextPartial || (source.directSubjectMatch && ["LinkedIn", "Personenprofile", "Persönliche Websites"].includes(source.channel))
+    ) : candidates;
     const sources = matchingContext
       .sort((a, b) => Number(b.contextMatch) - Number(a.contextMatch) || Number(b.directSubjectMatch) - Number(a.directSubjectMatch) || b.contextRatio - a.contextRatio || b._rank - a._rank)
       .slice(0, MAX_SUMMARIES);
     await summarizeSources(sources, cleanName, safeContext, safeFocus);
     const domains = new Set(sources.map((source) => source.domain));
     const directSources = sources.filter((source) => source.directSubjectMatch);
-    const confirmedDirectSources = directSources.filter((source) => source.contextMatch);
+    const confirmedDirectSources = directSources.filter((source) => source.contextVerified);
     const directDomains = new Set(confirmedDirectSources.map((source) => source.domain));
+    const contextSources = sources.filter((source) => source.contextVerified);
+    const contextDomains = new Set(contextSources.map((source) => source.domain));
     const status = !safeContext ? (sources.length >= 12 && domains.size >= 7 ? "ambiguous" : "context_missing")
-      : confirmedDirectSources.length >= 3 && directDomains.size >= 2 ? "confirmed" : sources.length ? "partial" : candidates.length ? "context_mismatch" : "no_exact_match";
+      : confirmedDirectSources.length >= 3 && directDomains.size >= 2 ? "confirmed"
+        : confirmedDirectSources.length >= 1 && contextSources.length >= 2 && contextDomains.size >= 2 ? "likely"
+          : sources.length ? "partial" : candidates.length ? "context_mismatch" : "no_exact_match";
     const message = status === "confirmed" ? "Vor- und Nachname sowie der angegebene Kontext werden von mehreren direkten Profil- oder Quellenseiten gestützt."
       : status === "partial" ? "Name und Kontext passen zu einigen Treffern, aber die Quellenlage ist noch dünn. Bitte Identität anhand der Quellen prüfen."
+      : status === "likely" ? "Ein direktes Profil und unabhängige öffentliche Quellen stützen den Kontext. Die Zuordnung ist sehr wahrscheinlich, aber nicht abschließend bestätigt."
       : status === "context_mismatch" ? "Es gibt Treffer mit genau diesem Namen, aber sie stützen den angegebenen Kontext nicht. Die Treffer werden deshalb ausgeblendet."
       : status === "no_exact_match" ? "Keine Quelle bestätigt Vor- und Nachnamen gemeinsam. Bitte Schreibweise und Kontext prüfen."
       : status === "ambiguous" ? "Viele Personen-Treffer passen zum Namen. Ohne Unternehmen, Stadt oder Rolle lässt sich die richtige Person nicht zuverlässig auswählen."
@@ -184,8 +220,8 @@ module.exports = async function handler(req, res) {
       name: cleanName,
       context: safeContext,
       focus: safeFocus,
-      identity: { status, message, exactNameMatches: candidates.length, contextMatched: sources.filter((source) => source.contextMatch).length, directMatches: directSources.length, directContextMatches: confirmedDirectSources.length, mentionOnly: sources.length - directSources.length, domainsChecked: domains.size, contextRequired: !safeContext && (status === "ambiguous" || candidates.length > 0) },
-      channels: plan.map((item) => item.channel),
+      identity: { status, message, exactNameMatches: candidates.length, contextMatched: contextSources.length, directMatches: directSources.length, directContextMatches: confirmedDirectSources.length, mentionOnly: sources.length - directSources.length, unverifiedDirectProfiles: directSources.filter((source) => source.contextUnverified).length, domainsChecked: domains.size, contextRequired: !safeContext && (status === "ambiguous" || candidates.length > 0) },
+      channels: [...new Set(searchedPlan.map((item) => item.channel))],
       sources,
       searchedAt: new Date().toISOString(),
     });
