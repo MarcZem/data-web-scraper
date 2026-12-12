@@ -8,6 +8,8 @@ Each run fans out to twelve focused Exa searches, covering people profiles, pers
 
 The first and last name must occur close together and in order within one source field. If context is provided, sources need evidence for it or must be direct profiles surfaced by a focused follow-up; profiles without visible context are clearly marked. A second hop follows organizations and projects found in strong first-hop evidence, with at most four additional searches. Summaries are grounded in the page excerpts; repeated identical facts are linked to each supporting source and marked corroborated only across independent domains.
 
+The result includes a concise profile assembled from cited source summaries: current activity, explicit career-history statements, projects and publications, public posts/topics, and talks/interviews. Every entry links to its source and retains its date when available. It does not infer a complete CV from missing or ambiguous records.
+
 Pages behind logins or access controls are not opened or bypassed. The tool does not infer sensitive traits or build a psychological assessment.
 
 When a context-matched public profile exposes an image on its own domain (or LinkedIn's image CDN), the briefing can show that image with a link back to the profile. It may also show role-based organizational mailboxes such as `press@` or `info@` when the address is published on a directly matched profile page and uses that organization's domain. It does not collect dates of birth, personal email addresses, phone numbers, or residential addresses.

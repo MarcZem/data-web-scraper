@@ -10,6 +10,7 @@ const {
   mergeSources,
   followupEntities,
   buildFactEvidence,
+  buildPersonaProfile,
   officialImageUrl,
   roleBasedEmail,
 } = handler._internals;
@@ -73,6 +74,19 @@ test("facts keep source provenance and only count independent domains", () => {
   assert.equal(facts[0].reliability, "corroborated");
   assert.equal(facts[0].independentDomains, 2);
   assert.deepEqual(facts[0].sources.map((source) => source.id), ["a", "b"]);
+});
+
+test("persona sections include cited professional history and public posts only when identity is supported", () => {
+  const sources = [
+    { id: "profile", url: "https://linkedin.com/in/mira", domain: "linkedin.com", channel: "LinkedIn", directSubjectMatch: true, contextVerified: true, contextMatch: true, summary: "Mira Sample joined Northbridge Lab in 2024 after working as a researcher.", publishedDate: "2025-01-01" },
+    { id: "post", url: "https://bsky.app/post/1", domain: "bsky.app", channel: "X, Bluesky & Mastodon", directSubjectMatch: false, contextVerified: true, contextMatch: true, summary: "Mira Sample publicly discussed open science and community research.", publishedDate: "2025-02-01" },
+    { id: "wrong", url: "https://linkedin.com/in/other", domain: "linkedin.com", channel: "LinkedIn", directSubjectMatch: true, contextVerified: false, contextMatch: false, summary: "Former product manager since 2020." },
+  ];
+  const profile = buildPersonaProfile(sources, "Northbridge Lab");
+  assert.equal(profile.currentActivity.length, 1);
+  assert.equal(profile.careerHistory[0].sourceId, "profile");
+  assert.equal(profile.publicPosts.some((item) => item.sourceId === "post"), true);
+  assert.equal(profile.currentActivity.some((item) => item.sourceId === "wrong"), false);
 });
 
 test("handler adaptively finds a direct LinkedIn profile and verifies it from page summary", async (t) => {

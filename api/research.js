@@ -158,6 +158,33 @@ function buildFactEvidence(sources, context) {
     .sort((a, b) => b.independentDomains - a.independentDomains || b.directSources - a.directSources)
     .slice(0, 12);
 }
+function buildPersonaProfile(sources, context) {
+  const eligible = sources.filter((source) => context ? source.contextVerified : source.directSubjectMatch);
+  const profileChannels = new Set(["Personenprofile", "Persönliche Websites", "LinkedIn"]);
+  const workChannels = new Set(["Fachbeiträge & Veröffentlichungen", "GitHub & öffentliche Projekte", "Vertiefung", "YouTube & Video", "Podcasts"]);
+  const postChannels = new Set(["Instagram, Facebook, TikTok & Threads", "X, Bluesky & Mastodon", "Reddit & öffentliche Foren", "Mastodon & offene Webquellen", "LinkedIn"]);
+  const newsChannels = new Set(["News & Interviews", "Podcasts", "YouTube & Video"]);
+  const careerSignal = /\b(?:19|20)\d{2}\b|\b(former|previous|worked|career|since|joined|founded|appointed|ehemals|früher|arbeitete|seit|gründete|gegründet|berufliche station|war tätig)\b/i;
+  const toEntry = (source) => ({
+    text: source.summary || source.excerpt,
+    date: source.publishedDate ? "Quelle vom " + source.publishedDate.slice(0, 10) : "",
+    domain: source.domain,
+    sourceId: source.id,
+    sourceUrl: source.url,
+    relation: source.directSubjectMatch ? "Direkte Profilquelle" : "Öffentliche Erwähnung",
+  });
+  const take = (predicate, limit = 5) => eligible.filter(predicate)
+    .sort((a, b) => sourceScore(b) - sourceScore(a))
+    .slice(0, limit)
+    .map(toEntry);
+  return {
+    currentActivity: take((source) => source.directSubjectMatch && profileChannels.has(source.channel), 4),
+    careerHistory: take((source) => source.directSubjectMatch && profileChannels.has(source.channel) && careerSignal.test(source.summary || source.excerpt), 6),
+    projectsAndWork: take((source) => workChannels.has(source.channel), 6),
+    publicPosts: take((source) => postChannels.has(source.channel), 6),
+    talksAndInterviews: take((source) => newsChannels.has(source.channel), 6),
+  };
+}
 function searchPlan(name, context, focus) {
   const quoted = '"' + name.replace(/["\\]/g, " ").trim() + '"';
   const anchor = [quoted, context, focus].filter(Boolean).join(" ");
@@ -378,6 +405,7 @@ module.exports = async function handler(req, res) {
       channels: [...new Set(searchedPlan.map((item) => item.channel))],
       sources,
       facts: buildFactEvidence(sources, safeContext),
+      persona: buildPersonaProfile(sources, safeContext),
       profileAssets: {
         portrait: portraitSource ? { url: portraitSource.imageUrl, sourceId: portraitSource.id, sourceUrl: portraitSource.url, label: "Bild auf der zugeordneten Profilseite" } : null,
         professionalContacts: publicContacts,
@@ -401,6 +429,7 @@ module.exports._internals = {
   followupEntities,
   followupSearchPlan,
   buildFactEvidence,
+  buildPersonaProfile,
   officialImageUrl,
   roleBasedEmail,
 };
