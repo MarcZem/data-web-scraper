@@ -6,7 +6,7 @@ function cleanResult(item, channel) {
     : (item.text || "");
   const text = rawText
     .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[E-Mail ausgeblendet]")
-    .replace(/(?:\+?\d[\d ()/.-]{7,}\d)/g, "[Telefonnummer ausgeblendet]")
+    .replace(/(?<!\d)(?:\+\d{1,3}[\s.-]?)?\(?\d{2,5}\)?[\s.-](?:\d[\s.-]?){6,10}\d(?!\d)/g, "[Telefonnummer ausgeblendet]")
     .replace(/\b\d{1,5}\s+[\p{L}][\p{L} .'-]{1,35}\s(?:Street|St\.|Road|Rd\.|Straße|Strasse|Weg|Allee)\b/giu, "[Adresse ausgeblendet]")
     .replace(/\b[\p{L}][\p{L} .'-]{1,35}\s(?:Straße|Strasse|Weg|Allee)\s+\d{1,5}\b/giu, "[Adresse ausgeblendet]");
   if (!item.url || !text || SOCIAL_WALL.test(text)) return null;
