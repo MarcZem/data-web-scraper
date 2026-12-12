@@ -15,10 +15,10 @@ function matchingName(name, haystack) {
 }
 function contextMatch(context, haystack) {
   const tokens = [...new Set(words(context).filter((word) => word.length > 2 && !CONTEXT_STOP.has(word)))];
-  if (!tokens.length) return { matched: false, ratio: 0 };
+  if (!tokens.length) return { matched: false, partial: false, ratio: 0 };
   const body = new Set(words(haystack));
   const count = tokens.filter((word) => body.has(word)).length;
-  return { matched: count >= Math.min(2, tokens.length), ratio: count / tokens.length };
+  return { matched: count >= Math.min(2, tokens.length), partial: count > 0, ratio: count / tokens.length };
 }
 function sanitize(value) {
   return String(value || "")
@@ -85,6 +85,7 @@ async function exaSearch(plan, name, context) {
     const searchable = [item.title, item.author, url, excerptRaw, item.text].join(" ");
     if (!url || !excerptRaw || SOCIAL_WALL.test(searchable) || !matchingName(name, searchable)) return null;
     const ctx = contextMatch(context, searchable);
+    const directSubjectMatch = matchingName(name, [item.title, item.author, url].join(" "));
     return {
       id: createHash("sha1").update(url).digest("hex").slice(0, 12),
       title: String(item.title || new URL(url).hostname).slice(0, 240),
@@ -95,7 +96,9 @@ async function exaSearch(plan, name, context) {
       summary: "",
       channel: plan.channel,
       contextMatch: ctx.matched,
+      contextPartial: ctx.partial,
       contextRatio: ctx.ratio,
+      directSubjectMatch,
       author: String(item.author || "").slice(0, 160),
       _rank: Number(item.score || 0),
       _text: item.text || "",
@@ -124,7 +127,7 @@ async function summarizeSources(sources, name, context, focus) {
     (context ? "Only treat it as the intended person when it supports this context: " + context + "." : "The identity has not been disambiguated with extra context.") +
     " Keep only explicit facts useful for preparing a respectful interview, including publicly stated interests, projects, writing, talks, and work. " +
     (focus ? "Give extra weight to relevance for: " + focus + "." : "") +
-    " Do not infer personality or repeat personal contact details, home addresses, health, family, or other sensitive private information. If the page does not clearly refer to this person, say so plainly.";
+    " A source may profile the person or only mention them; summarize that distinction plainly and do not present a mention as their own profile. Do not infer personality or repeat personal contact details, home addresses, health, family, or other sensitive private information. If the page does not clearly refer to this person, say so plainly.";
   try {
     const response = await fetch("https://api.exa.ai/contents", {
       method: "POST",
@@ -160,15 +163,18 @@ module.exports = async function handler(req, res) {
   try {
     const batches = await mapWithConcurrency(plan, 5, (item) => exaSearch(item, cleanName, safeContext));
     const candidates = [...new Map(batches.flat().map((source) => [source.url, source])).values()];
-    const matchingContext = safeContext ? candidates.filter((source) => source.contextMatch) : candidates;
+    const matchingContext = safeContext ? candidates.filter((source) => source.contextPartial) : candidates;
     const sources = matchingContext
-      .sort((a, b) => Number(b.contextMatch) - Number(a.contextMatch) || b.contextRatio - a.contextRatio || b._rank - a._rank)
+      .sort((a, b) => Number(b.contextMatch) - Number(a.contextMatch) || Number(b.directSubjectMatch) - Number(a.directSubjectMatch) || b.contextRatio - a.contextRatio || b._rank - a._rank)
       .slice(0, MAX_SUMMARIES);
     await summarizeSources(sources, cleanName, safeContext, safeFocus);
     const domains = new Set(sources.map((source) => source.domain));
+    const directSources = sources.filter((source) => source.directSubjectMatch);
+    const confirmedDirectSources = directSources.filter((source) => source.contextMatch);
+    const directDomains = new Set(confirmedDirectSources.map((source) => source.domain));
     const status = !safeContext ? (sources.length >= 12 && domains.size >= 7 ? "ambiguous" : "context_missing")
-      : sources.length >= 3 && domains.size >= 2 ? "confirmed" : sources.length ? "partial" : candidates.length ? "context_mismatch" : "no_exact_match";
-    const message = status === "confirmed" ? "Vor- und Nachname sowie der angegebene Kontext werden von mehreren Quellen gestützt."
+      : confirmedDirectSources.length >= 3 && directDomains.size >= 2 ? "confirmed" : sources.length ? "partial" : candidates.length ? "context_mismatch" : "no_exact_match";
+    const message = status === "confirmed" ? "Vor- und Nachname sowie der angegebene Kontext werden von mehreren direkten Profil- oder Quellenseiten gestützt."
       : status === "partial" ? "Name und Kontext passen zu einigen Treffern, aber die Quellenlage ist noch dünn. Bitte Identität anhand der Quellen prüfen."
       : status === "context_mismatch" ? "Es gibt Treffer mit genau diesem Namen, aber sie stützen den angegebenen Kontext nicht. Die Treffer werden deshalb ausgeblendet."
       : status === "no_exact_match" ? "Keine Quelle bestätigt Vor- und Nachnamen gemeinsam. Bitte Schreibweise und Kontext prüfen."
@@ -178,7 +184,7 @@ module.exports = async function handler(req, res) {
       name: cleanName,
       context: safeContext,
       focus: safeFocus,
-      identity: { status, message, exactNameMatches: candidates.length, contextMatched: sources.length, domainsChecked: domains.size, contextRequired: !safeContext && (status === "ambiguous" || candidates.length > 0) },
+      identity: { status, message, exactNameMatches: candidates.length, contextMatched: sources.filter((source) => source.contextMatch).length, directMatches: directSources.length, directContextMatches: confirmedDirectSources.length, mentionOnly: sources.length - directSources.length, domainsChecked: domains.size, contextRequired: !safeContext && (status === "ambiguous" || candidates.length > 0) },
       channels: plan.map((item) => item.channel),
       sources,
       searchedAt: new Date().toISOString(),
