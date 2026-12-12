@@ -1,6 +1,7 @@
 const SOCIAL_WALL = /agree\s*&?\s*join linkedin|join linkedin|sign in to continue|log in to continue|login to view|please log in/i;
 const CONTEXT_STOP = new Set("the and for with from at in on of inc llc company role und von der die das den dem des im am an bei mit fur zu zum zur aus nach uber".split(" "));
-const MAX_SUMMARIES = 32;
+const MAX_SOURCES = 32;
+const FIRST_PASS_SUMMARIES = 24;
 const { createHash } = require("crypto");
 
 function fold(value) {
@@ -10,8 +11,21 @@ function words(value) { return fold(value).match(/[\p{L}\p{N}]+/gu) || []; }
 function matchingName(name, haystack) {
   const parts = words(name);
   if (parts.length < 2) return false;
-  const body = new Set(words(haystack));
-  return body.has(parts[0]) && body.has(parts[parts.length - 1]);
+  const body = words(haystack);
+  const firstPositions = body.flatMap((word, index) => word === parts[0] ? [index] : []);
+  return firstPositions.some((start) => body.slice(start + 1, start + 6).includes(parts[parts.length - 1]));
+}
+function matchingPhrase(phrase, haystack) {
+  const expected = words(phrase);
+  const actual = words(haystack);
+  if (!expected.length) return false;
+  let cursor = -1;
+  for (const token of expected) {
+    const next = actual.findIndex((word, index) => index > cursor && word === token);
+    if (next < 0 || (cursor >= 0 && next - cursor > 3)) return false;
+    cursor = next;
+  }
+  return true;
 }
 function contextMatch(context, haystack) {
   const tokens = [...new Set(words(context).filter((word) => word.length > 2 && !CONTEXT_STOP.has(word)))];
@@ -35,8 +49,92 @@ function fallbackSummary(highlights, fullText, name) {
   return sentences.slice(0, 2).join(" ").slice(0, 620) || "Öffentliche Quelle mit Namensbezug zu " + name + "; bitte Originalseite prüfen.";
 }
 function canonicalUrl(value) {
-  try { const url = new URL(value); url.hash = ""; url.search = ""; return url.href.replace(/\/$/, ""); }
+  try {
+    const url = new URL(value);
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) if (/^(utm_|fbclid$|gclid$|trk$|ref$|source$)/i.test(key)) url.searchParams.delete(key);
+    url.searchParams.sort();
+    return url.href.replace(/\/$/, "");
+  }
   catch { return ""; }
+}
+function registrableDomain(value) {
+  const labels = new URL(value).hostname.replace(/^www\./, "").split(".");
+  const compoundSuffixes = new Set(["co.uk", "org.uk", "com.au", "net.au", "co.nz", "co.jp", "com.br", "com.cn", "com.sg", "co.in"]);
+  const lastTwo = labels.slice(-2).join(".");
+  return labels.slice(-(compoundSuffixes.has(lastTwo) ? 3 : 2)).join(".");
+}
+function sourceScore(source) {
+  const channelBoost = source.channel === "Personenprofile" || source.channel === "Persönliche Websites" ? 1.5
+    : source.channel === "LinkedIn" || source.channel === "Fachbeiträge & Veröffentlichungen" ? 1.2
+      : source.channel === "News & Interviews" || source.channel === "Podcasts" ? 0.8 : 0;
+  const ageDays = source.publishedDate ? Math.max(0, (Date.now() - Date.parse(source.publishedDate)) / 86400000) : Infinity;
+  const freshness = ageDays < 365 ? 0.5 : ageDays < 1825 ? 0.2 : 0;
+  return (source.directSubjectMatch ? 3 : 0) + (source.contextMatch ? 4 : source.contextPartial ? 1 : 0) + (source.entityMatch ? 1.5 : 0) + channelBoost + freshness + (source._rank || 0);
+}
+function mergeSources(sources) {
+  const byUrl = new Map();
+  for (const source of sources) {
+    const previous = byUrl.get(source.url);
+    if (!previous || sourceScore(source) > sourceScore(previous)) byUrl.set(source.url, source);
+  }
+  return [...byUrl.values()];
+}
+function followupEntities(sources, name, context, limit = 2) {
+  const ignored = new Set([...words(name), ...words(context), "this", "that", "the", "from", "with", "über", "eine", "einer", "der", "die", "das", "ein", "zum", "beim", "nach", "about", "public", "profile", "linkedin", "instagram", "facebook", "github"]);
+  const counts = new Map();
+  const singleEntity = /\b[\p{Lu}][\p{L}\d&.'’–-]{3,}(?:GmbH|AG|Stiftung|Foundation|University|Universität|Gymnasium|Institute|Institut|Inc\.?|Corp\.?|Labs?)\b/gu;
+  const nameSequence = /\b[\p{Lu}][\p{L}\d&.'’–-]*(?:\s+[\p{Lu}][\p{L}\d&.'’–-]*){1,3}\b/gu;
+  for (const source of sources) {
+    const text = [source.title, source.summary, source.excerpt, source._text].join(" ");
+    const sentences = text.split(/(?<=[.!?])\s+/);
+    const found = new Set(sentences.flatMap((sentence) =>
+      [...sentence.matchAll(nameSequence)].map((match) => match[0]).concat([...sentence.matchAll(singleEntity)].map((match) => match[0]))
+    ));
+    for (const value of found) {
+      const clean = value.replace(/\s+/g, " ").trim().replace(/[.,;:!?]+$/, "");
+      const tokens = words(clean);
+      if (tokens.length < 2 && !/(gmbh|ag|stiftung|foundation|university|universität|gymnasium|institute|institut|inc|corp|labs?)$/i.test(clean)) continue;
+      if (tokens.every((token) => ignored.has(token))) continue;
+      const prior = counts.get(clean) || { value: clean, domains: new Set(), score: 0 };
+      prior.domains.add(source.domain);
+      prior.score += sourceScore(source);
+      counts.set(clean, prior);
+    }
+  }
+  return [...counts.values()]
+    .filter((entity) => entity.score > 0)
+    .sort((a, b) => b.domains.size - a.domains.size || b.score - a.score)
+    .slice(0, limit)
+    .map((entity) => entity.value);
+}
+function buildFactEvidence(sources, context) {
+  const grouped = new Map();
+  for (const source of sources) {
+    if (context && !source.contextVerified) continue;
+    const sentences = String(source.summary || "").split(/(?<=[.!?])\s+/);
+    for (const sentence of sentences) {
+      const text = sentence.trim();
+      if (text.length < 45 || /does not (otherwise )?profile|not a personal profile|only a brief/i.test(text)) continue;
+      const key = fold(text).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+      if (!key) continue;
+      const prior = grouped.get(key) || { text, sources: [], domains: new Set(), directSources: 0 };
+      if (!prior.sources.some((item) => item.id === source.id)) prior.sources.push({ id: source.id, url: source.url, domain: source.domain });
+      prior.domains.add(source.domain);
+      if (source.directSubjectMatch) prior.directSources++;
+      grouped.set(key, prior);
+    }
+  }
+  return [...grouped.values()]
+    .map((fact) => ({
+      text: fact.text,
+      sources: fact.sources,
+      independentDomains: fact.domains.size,
+      reliability: fact.domains.size >= 2 ? "corroborated" : "single-source",
+      directSources: fact.directSources,
+    }))
+    .sort((a, b) => b.independentDomains - a.independentDomains || b.directSources - a.directSources)
+    .slice(0, 12);
 }
 function searchPlan(name, context, focus) {
   const quoted = '"' + name.replace(/["\\]/g, " ").trim() + '"';
@@ -56,17 +154,21 @@ function searchPlan(name, context, focus) {
     { channel: "Mastodon & offene Webquellen", query: anchor + " Mastodon public profile posts events talks", numResults: 4 },
   ];
 }
-function followupSearchPlan(name, context) {
-  if (!context) return [];
+function followupSearchPlan(name, context, entities = [], needsLinkedIn = true) {
   const quotedName = '"' + name.replace(/["\\]/g, " ").trim() + '"';
-  const quotedContext = '"' + context.replace(/["\\]/g, " ").trim() + '"';
-  // Only spend extra searches when the broad pass could not find a direct profile.
-  // The short exact-name query catches profiles whose indexed snippet omits school/company.
-  return [
-    { channel: "LinkedIn", query: quotedName + " " + quotedContext + " profile", includeDomains: ["linkedin.com"], numResults: 8, followup: true },
-    { channel: "LinkedIn", query: quotedName + " public profile education experience", includeDomains: ["linkedin.com"], numResults: 6, followup: true },
-    { channel: "Personenprofile", query: quotedName + " " + quotedContext + " profile biography", category: "people", numResults: 6, followup: true },
-  ];
+  const quotedContext = context ? ' "' + context.replace(/["\\]/g, " ").trim() + '"' : "";
+  const plan = [];
+  if (needsLinkedIn && context) {
+    plan.push(
+      { channel: "LinkedIn", query: quotedName + quotedContext + " profile", includeDomains: ["linkedin.com"], numResults: 8, followup: true },
+      { channel: "LinkedIn", query: quotedName + " public profile education experience", includeDomains: ["linkedin.com"], numResults: 6, followup: true },
+    );
+  }
+  const remaining = Math.max(0, 4 - plan.length);
+  for (const entity of entities.slice(0, remaining)) {
+    plan.push({ channel: "Vertiefung", entity, query: quotedName + ' "' + entity.replace(/["\\]/g, " ") + '" projects events talks interview', numResults: 5, followup: true });
+  }
+  return plan;
 }
 
 async function exaSearch(plan, name, context) {
@@ -94,15 +196,16 @@ async function exaSearch(plan, name, context) {
   return (data.results || []).map((item) => {
     const url = canonicalUrl(item.url);
     const excerptRaw = (Array.isArray(item.highlights) ? item.highlights.join(" ") : "") || item.text || "";
-    const searchable = [item.title, item.author, url, excerptRaw, item.text].join(" ");
-    if (!url || !excerptRaw || SOCIAL_WALL.test(searchable) || !matchingName(name, searchable)) return null;
+    const searchableParts = [item.title, item.author, url, excerptRaw, item.text].filter(Boolean);
+    const searchable = searchableParts.join(" ");
+    if (!url || !excerptRaw || SOCIAL_WALL.test(searchable) || !searchableParts.some((part) => matchingName(name, part))) return null;
     const ctx = contextMatch(context, searchable);
-    const directSubjectMatch = matchingName(name, [item.title, item.author, url].join(" "));
+    const directSubjectMatch = [item.title, item.author, url].some((part) => matchingName(name, part));
     return {
       id: createHash("sha1").update(url).digest("hex").slice(0, 12),
       title: String(item.title || new URL(url).hostname).slice(0, 240),
       url,
-      domain: new URL(url).hostname.replace(/^www\./, ""),
+      domain: registrableDomain(url),
       publishedDate: item.publishedDate || null,
       excerpt: sanitize(excerptRaw).slice(0, 1100),
       summary: "",
@@ -111,6 +214,8 @@ async function exaSearch(plan, name, context) {
       contextPartial: ctx.partial,
       contextRatio: ctx.ratio,
       directSubjectMatch,
+      followupEntity: plan.entity || "",
+      entityMatch: Boolean(plan.entity && matchingPhrase(plan.entity, searchable)),
       contextVerified: ctx.matched,
       contextUnverified: false,
       author: String(item.author || "").slice(0, 160),
@@ -137,7 +242,7 @@ async function mapWithConcurrency(items, limit, fn) {
 async function summarizeSources(sources, name, context, focus) {
   if (!sources.length) return;
   const urls = sources.map((source) => source.url);
-  const task = "Write a concise 1-2 sentence summary for each page about " + name + ". " +
+  const task = "Write in clear German, using 1-2 concise sentences about " + name + ". Each sentence should state one concrete, source-supported fact; preserve dates and distinguish current from past information. Avoid generic filler and do not translate official project or organization names. " +
     (context ? "Only treat it as the intended person when it supports this context: " + context + "." : "The identity has not been disambiguated with extra context.") +
     " Keep only explicit facts useful for preparing a respectful interview, including publicly stated interests, projects, writing, talks, and work. " +
     (focus ? "Give extra weight to relevance for: " + focus + "." : "") +
@@ -184,21 +289,35 @@ module.exports = async function handler(req, res) {
   const plan = searchPlan(cleanName, safeContext, safeFocus);
   try {
     let searchedPlan = plan;
-    const batches = await mapWithConcurrency(plan, 5, (item) => exaSearch(item, cleanName, safeContext));
-    let candidates = [...new Map(batches.flat().map((source) => [source.url, source])).values()];
-    if (safeContext && !candidates.some((source) => source.directSubjectMatch && source.domain === "linkedin.com")) {
-      const followups = followupSearchPlan(cleanName, safeContext);
-      const extra = await mapWithConcurrency(followups, 3, (item) => exaSearch(item, cleanName, safeContext));
-      searchedPlan = [...plan, ...followups];
-      candidates = [...new Map([...candidates, ...extra.flat()].map((source) => [source.url, source])).values()];
-    }
+    let failedQueries = 0;
+    const runQueries = (items, concurrency) => mapWithConcurrency(items, concurrency, async (item) => {
+      try { return await exaSearch(item, cleanName, safeContext); }
+      catch { failedQueries++; return []; }
+    });
+    const batches = await runQueries(plan, 5);
+    let candidates = mergeSources(batches.flat());
+    if (failedQueries === plan.length) return res.status(502).json({ error: "Die Websuche ist gerade nicht erreichbar. Bitte versuche es später erneut." });
     const matchingContext = safeContext ? candidates.filter((source) =>
       source.contextPartial || (source.directSubjectMatch && ["LinkedIn", "Personenprofile", "Persönliche Websites"].includes(source.channel))
     ) : candidates;
-    const sources = matchingContext
-      .sort((a, b) => Number(b.contextMatch) - Number(a.contextMatch) || Number(b.directSubjectMatch) - Number(a.directSubjectMatch) || b.contextRatio - a.contextRatio || b._rank - a._rank)
-      .slice(0, MAX_SUMMARIES);
+    const firstPass = matchingContext.sort((a, b) => sourceScore(b) - sourceScore(a)).slice(0, FIRST_PASS_SUMMARIES);
+
+    // Second hop: follow concrete entities in first-hop excerpts, then summarize all selected pages once.
+    const needsLinkedIn = safeContext && !candidates.some((source) => source.directSubjectMatch && source.domain === "linkedin.com");
+    const entities = safeContext ? followupEntities(firstPass, cleanName, safeContext, 4) : [];
+    const followups = followupSearchPlan(cleanName, safeContext, entities, needsLinkedIn);
+    if (followups.length) {
+      const extra = await runQueries(followups, 3);
+      searchedPlan = [...plan, ...followups];
+      candidates = mergeSources([...candidates, ...extra.flat()]);
+    }
+    const firstUrls = new Set(firstPass.map((source) => source.url));
+    const secondPass = candidates.filter((source) =>
+      !firstUrls.has(source.url) && (source.contextPartial || source.entityMatch || (source.directSubjectMatch && ["LinkedIn", "Personenprofile", "Persönliche Websites", "Vertiefung"].includes(source.channel)))
+    ).sort((a, b) => sourceScore(b) - sourceScore(a)).slice(0, Math.max(0, MAX_SOURCES - firstPass.length));
+    const sources = mergeSources([...firstPass, ...secondPass]).sort((a, b) => sourceScore(b) - sourceScore(a)).slice(0, MAX_SOURCES);
     await summarizeSources(sources, cleanName, safeContext, safeFocus);
+
     const domains = new Set(sources.map((source) => source.domain));
     const directSources = sources.filter((source) => source.directSubjectMatch);
     const confirmedDirectSources = directSources.filter((source) => source.contextVerified);
@@ -223,6 +342,7 @@ module.exports = async function handler(req, res) {
       identity: { status, message, exactNameMatches: candidates.length, contextMatched: contextSources.length, directMatches: directSources.length, directContextMatches: confirmedDirectSources.length, mentionOnly: sources.length - directSources.length, unverifiedDirectProfiles: directSources.filter((source) => source.contextUnverified).length, domainsChecked: domains.size, contextRequired: !safeContext && (status === "ambiguous" || candidates.length > 0) },
       channels: [...new Set(searchedPlan.map((item) => item.channel))],
       sources,
+      facts: buildFactEvidence(sources, safeContext),
       searchedAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -230,3 +350,16 @@ module.exports = async function handler(req, res) {
     return res.status(502).json({ error: status === "429" ? "Die Websuche ist gerade ausgelastet. Bitte versuche es später erneut." : "Websuche fehlgeschlagen. Prüfe den API-Schlüssel und versuche es erneut." });
   }
 }
+
+module.exports._internals = {
+  matchingName,
+  matchingPhrase,
+  contextMatch,
+  canonicalUrl,
+  registrableDomain,
+  sourceScore,
+  mergeSources,
+  followupEntities,
+  followupSearchPlan,
+  buildFactEvidence,
+};

@@ -4,11 +4,19 @@ An interview-research briefing tool. Enter a person's full name and an optional 
 
 ## Public channels searched
 
-Each run fans out to twelve focused Exa searches, covering people profiles, personal websites, LinkedIn, public Instagram/Facebook/TikTok/Threads/X/Bluesky/Mastodon pages, YouTube/video, podcasts, news/interviews, publications, Reddit/forums, and GitHub/projects. Search coverage depends on what Exa has indexed.
+Each run fans out to twelve focused Exa searches, covering people profiles, personal websites, LinkedIn, public Instagram/Facebook/TikTok/Threads/X/Bluesky/Mastodon pages, YouTube/video, podcasts, news/interviews, publications, Reddit/forums, and GitHub/projects. Search coverage depends on what Exa has indexed. Results are ranked by ordered full-name proximity, context evidence, direct profile signals, source type, and freshness, then deduplicated by canonical URL and registrable domain.
 
-Exact first/last-name matches are required. If context is provided, a source must also support at least one or two distinctive context terms to appear in the results. Without context, matches are marked unverified; common names should include a company, city, or role. Source summaries are generated for relevant pages and every summary links to its source.
+The first and last name must occur close together and in order within one source field. If context is provided, sources need evidence for it or must be direct profiles surfaced by a focused follow-up; profiles without visible context are clearly marked. A second hop follows organizations and projects found in strong first-hop evidence, with at most four additional searches. Summaries are grounded in the page excerpts; repeated identical facts are linked to each supporting source and marked corroborated only across independent domains.
 
 Pages behind logins or access controls are not opened or bypassed. The tool does not infer sensitive traits or build a psychological assessment.
+
+## Local checks
+
+Run the deterministic mocked search and ranking checks without using Exa credits:
+
+```sh
+node --test
+```
 
 ## Run locally
 
@@ -26,4 +34,4 @@ Open the local URL shown by Vercel. The API key remains server-side and must not
 
 The GitHub repository is `MarcZem/data-web-scraper`. Set `EXA_API_KEY` under Project Settings → Environment Variables for Production, Preview, and Development. The static UI and `/api/research` serverless function deploy together.
 
-Each run makes twelve Exa Search requests and requests summaries for up to 32 identity-matched pages. Actual usage depends on returned results and Exa's current pricing. The app does not persist research results.
+Each run makes twelve initial Exa Search requests and makes at most four conditional follow-ups. It requests page summaries for up to 32 relevant pages. Local tests replace `fetch` with fixtures and make no Exa requests. Actual hosted usage depends on the returned results and Exa's current pricing. The app does not persist research results.
