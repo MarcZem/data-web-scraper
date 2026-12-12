@@ -58,20 +58,25 @@ function searchPlan(name, context, focus) {
 }
 
 async function exaSearch(plan, name, context) {
-  const response = await fetch("https://api.exa.ai/search", {
-    method: "POST",
-    headers: { "x-api-key": process.env.EXA_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      query: plan.query,
-      type: "auto",
-      category: plan.category,
-      includeDomains: plan.includeDomains,
-      numResults: plan.numResults,
-      contents: { highlights: true, text: { maxCharacters: 1800 } },
-      objective: "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.",
-    }),
-    signal: AbortSignal.timeout(25000),
-  });
+  let response;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    response = await fetch("https://api.exa.ai/search", {
+      method: "POST",
+      headers: { "x-api-key": process.env.EXA_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: plan.query,
+        type: "auto",
+        category: plan.category,
+        includeDomains: plan.includeDomains,
+        numResults: plan.numResults,
+        contents: { highlights: true, text: { maxCharacters: 1800 } },
+        objective: "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.",
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+    if (response.status !== 429 || attempt === 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1)));
+  }
   if (!response.ok) throw new Error("search_" + response.status);
   const data = await response.json();
   return (data.results || []).map((item) => {
@@ -96,6 +101,20 @@ async function exaSearch(plan, name, context) {
       _text: item.text || "",
     };
   }).filter(Boolean);
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 async function summarizeSources(sources, name, context, focus) {
@@ -139,7 +158,7 @@ module.exports = async function handler(req, res) {
   const safeFocus = typeof focus === "string" ? focus.trim().slice(0, 180) : "";
   const plan = searchPlan(cleanName, safeContext, safeFocus);
   try {
-    const batches = await Promise.all(plan.map((item) => exaSearch(item, cleanName, safeContext)));
+    const batches = await mapWithConcurrency(plan, 5, (item) => exaSearch(item, cleanName, safeContext));
     const candidates = [...new Map(batches.flat().map((source) => [source.url, source])).values()];
     const matchingContext = safeContext ? candidates.filter((source) => source.contextMatch) : candidates;
     const sources = matchingContext
