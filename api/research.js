@@ -10,8 +10,9 @@ function fold(value) {
 function words(value) { return fold(value).match(/[\p{L}\p{N}]+/gu) || []; }
 function matchingName(name, haystack) {
   const parts = words(name);
-  if (parts.length < 2) return false;
   const body = words(haystack);
+  if (parts.length === 1) return body.includes(parts[0]);
+  if (parts.length < 1) return false;
   const firstPositions = body.flatMap((word, index) => word === parts[0] ? [index] : []);
   return firstPositions.some((start) => body.slice(start + 1, start + 6).includes(parts[parts.length - 1]));
 }
@@ -28,11 +29,57 @@ function matchingPhrase(phrase, haystack) {
   return true;
 }
 function contextMatch(context, haystack) {
-  const tokens = [...new Set(words(context).filter((word) => word.length > 2 && !CONTEXT_STOP.has(word)))];
+  const tokens = contextTokens(context);
   if (!tokens.length) return { matched: false, partial: false, ratio: 0 };
   const body = new Set(words(haystack));
   const count = tokens.filter((word) => body.has(word)).length;
   return { matched: count >= Math.min(2, tokens.length), partial: count > 0, ratio: count / tokens.length };
+}
+function contextTokens(context) {
+  return [...new Set(words(context).filter((word) => word.length > 2 && !CONTEXT_STOP.has(word)))];
+}
+function extractCandidateName(firstName, source) {
+  const first = words(firstName)[0];
+  const namePattern = /[\p{Lu}][\p{L}\p{M}'’.-]+\s+[\p{Lu}][\p{L}\p{M}'’.-]+/gu;
+  for (const text of [source.title, source.author, source.excerpt]) {
+    for (const match of String(text || "").matchAll(namePattern)) {
+      const candidate = match[0].trim();
+      const parts = words(candidate);
+      if (parts[0] === first && parts.length >= 2 && matchingName(firstName, candidate)) return candidate;
+    }
+  }
+  return "";
+}
+function buildCandidates(sources, firstName) {
+  const grouped = new Map();
+  for (const source of sources) {
+    const fullName = extractCandidateName(firstName, source);
+    const key = fullName ? "name:" + fold(fullName) + "|domain:" + source.domain : "source:" + source.url;
+    const candidate = grouped.get(key) || {
+      id: createHash("sha1").update(key).digest("hex").slice(0, 12),
+      fullName,
+      name: fullName || firstName,
+      title: source.title,
+      domain: source.domain,
+      url: source.url,
+      excerpt: source.excerpt,
+      sources: [],
+      contextMatch: false,
+    };
+    candidate.sources.push({ title: source.title, domain: source.domain, url: source.url, excerpt: source.excerpt });
+    candidate.contextMatch ||= source.contextMatch;
+    if (!candidate.fullName && source.excerpt.length > candidate.excerpt.length) {
+      candidate.title = source.title;
+      candidate.domain = source.domain;
+      candidate.url = source.url;
+      candidate.excerpt = source.excerpt;
+    }
+    grouped.set(key, candidate);
+  }
+  return [...grouped.values()]
+    .map(({ sources, ...candidate }) => ({ ...candidate, excerpt: candidate.excerpt.slice(0, 360), sourceCount: sources.length }))
+    .sort((a, b) => Number(Boolean(b.fullName)) - Number(Boolean(a.fullName)) || b.sourceCount - a.sourceCount || Number(b.contextMatch) - Number(a.contextMatch))
+    .slice(0, 10);
 }
 function sanitize(value) {
   return String(value || "")
@@ -185,6 +232,15 @@ function buildPersonaProfile(sources, context) {
     talksAndInterviews: take((source) => newsChannels.has(source.channel), 6),
   };
 }
+function candidateSearchPlan(name, context) {
+  const quotedName = '"' + name.replace(/["\\]/g, " ").trim() + '"';
+  const quotedContext = '"' + context.replace(/["\\]/g, " ").trim() + '"';
+  const anchor = quotedName + " " + quotedContext;
+  return [
+    { channel: "Personenprofile", query: anchor + " public profile biography person", category: "people", numResults: 12, candidateDiscovery: true },
+    { channel: "LinkedIn", query: anchor + " public profile", includeDomains: ["linkedin.com"], numResults: 8, candidateDiscovery: true },
+  ];
+}
 function searchPlan(name, context, focus) {
   const quoted = '"' + name.replace(/["\\]/g, " ").trim() + '"';
   const anchor = [quoted, context, focus].filter(Boolean).join(" ");
@@ -221,6 +277,9 @@ function followupSearchPlan(name, context, entities = [], needsLinkedIn = true) 
 }
 
 async function exaSearch(plan, name, context) {
+  const searchObjective = plan.candidateDiscovery
+    ? "Find public profile and people sources that contain the exact first name " + name + " and support this identity context: " + context + ". Return plausible namesakes as separate sources; do not choose or merge a person."
+    : "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. " + (plan.followup ? "Do not discard a direct profile merely because the search snippet omits the context; return it for page-level verification. " : "") + "Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.";
   let response;
   for (let attempt = 0; attempt < 3; attempt++) {
     response = await fetch("https://api.exa.ai/search", {
@@ -233,7 +292,7 @@ async function exaSearch(plan, name, context) {
         includeDomains: plan.includeDomains,
         numResults: plan.numResults,
         contents: { highlights: true, text: { maxCharacters: 1800 } },
-        objective: "Find sources about the exact person named " + name + ". Use this disambiguating context: " + (context || "none provided") + ". Prefer pages containing both first and last name together with this context. " + (plan.followup ? "Do not discard a direct profile merely because the search snippet omits the context; return it for page-level verification. " : "") + "Exclude namesakes and unrelated mentions. Prioritize direct profiles, first-person public content, original interviews, and primary sources.",
+        objective: searchObjective,
       }),
       signal: AbortSignal.timeout(25000),
     });
@@ -247,8 +306,10 @@ async function exaSearch(plan, name, context) {
     const excerptRaw = (Array.isArray(item.highlights) ? item.highlights.join(" ") : "") || item.text || "";
     const searchableParts = [item.title, item.author, url, excerptRaw, item.text].filter(Boolean);
     const searchable = searchableParts.join(" ");
-    if (!url || !excerptRaw || SOCIAL_WALL.test(searchable) || !searchableParts.some((part) => matchingName(name, part))) return null;
+    const nameMatched = searchableParts.some((part) => matchingName(name, part));
+    if (!url || !excerptRaw || SOCIAL_WALL.test(searchable) || !nameMatched) return null;
     const ctx = contextMatch(context, searchable);
+    if (words(name).length === 1 && !ctx.matched) return null;
     const directSubjectMatch = [item.title, item.author, url].some((part) => matchingName(name, part));
     return {
       id: createHash("sha1").update(url).digest("hex").slice(0, 12),
@@ -335,14 +396,41 @@ module.exports = async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   if (req.method !== "POST") return res.status(405).json({ error: "Nur POST ist erlaubt." });
-  if (!process.env.EXA_API_KEY) return res.status(503).json({ error: "Websuche ist noch nicht konfiguriert. EXA_API_KEY fehlt in den Vercel-Umgebungsvariablen." });
   const { name, context = "", focus = "" } = req.body || {};
-  if (typeof name !== "string" || name.trim().length > 120 || words(name).length < 2) {
-    return res.status(400).json({ error: "Bitte Vor- und Nachnamen eingeben (z. B. Alex Beispiel)." });
+  if (typeof name !== "string" || name.trim().length > 120 || words(name).length < 1) {
+    return res.status(400).json({ error: "Bitte mindestens einen Vornamen eingeben." });
   }
   const cleanName = name.trim().replace(/\s+/g, " ");
   const safeContext = typeof context === "string" ? context.trim().slice(0, 180) : "";
   const safeFocus = typeof focus === "string" ? focus.trim().slice(0, 180) : "";
+  const firstNameOnly = words(cleanName).length === 1;
+  if (firstNameOnly && contextTokens(safeContext).length < 1) {
+    return res.status(400).json({ error: "Bei einer Suche nur mit Vornamen ist ein Identitätshinweis erforderlich, zum Beispiel Unternehmen, Schule, Stadt oder Rolle." });
+  }
+  if (!process.env.EXA_API_KEY) return res.status(503).json({ error: "Websuche ist noch nicht konfiguriert. EXA_API_KEY fehlt in den Vercel-Umgebungsvariablen." });
+  if (firstNameOnly) {
+    const candidatePlan = candidateSearchPlan(cleanName, safeContext);
+    let failedQueries = 0;
+    const batches = await mapWithConcurrency(candidatePlan, 2, async (item) => {
+      try { return await exaSearch(item, cleanName, safeContext); }
+      catch { failedQueries++; return []; }
+    });
+    if (failedQueries === candidatePlan.length) return res.status(502).json({ error: "Die Websuche ist gerade nicht erreichbar. Bitte versuche es später erneut." });
+    const candidates = buildCandidates(mergeSources(batches.flat()), cleanName);
+    return res.status(200).json({
+      mode: "candidates",
+      name: cleanName,
+      context: safeContext,
+      identity: {
+        status: candidates.length ? "ambiguous" : "no_exact_match",
+        message: candidates.length
+          ? "Mehrere Treffer passen zum Vornamen und Kontext. Wähle die gesuchte Person aus; erst danach wird ihr Briefing erstellt."
+          : "Keine passenden Profile mit diesem Vornamen und Kontext gefunden. Prüfe den Hinweis oder ergänze einen weiteren Begriff.",
+        contextRequired: true,
+      },
+      candidates,
+    });
+  }
   const plan = searchPlan(cleanName, safeContext, safeFocus);
   try {
     let searchedPlan = plan;

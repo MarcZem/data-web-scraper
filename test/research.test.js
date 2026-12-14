@@ -169,3 +169,79 @@ test("handler adaptively finds a direct LinkedIn profile and verifies it from pa
   assert.equal(summaryCalls, 1);
   assert.equal(searchCalls, 15); // 12 broad searches plus two LinkedIn and one entity follow-up
 });
+
+test("first-name searches require context before making any search request", async (t) => {
+  const originalFetch = global.fetch;
+  const originalKey = process.env.EXA_API_KEY;
+  process.env.EXA_API_KEY = "local-mock-key";
+  let searchCalls = 0;
+  global.fetch = async () => { searchCalls++; throw new Error("A search must not run without context"); };
+  t.after(() => {
+    global.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = originalKey;
+  });
+  const response = {
+    statusCode: 0,
+    headers: {},
+    setHeader(key, value) { this.headers[key] = value; },
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.body = value; return this; },
+  };
+  await handler({ method: "POST", body: { name: "Olivia" } }, response);
+  assert.equal(response.statusCode, 400);
+  assert.match(response.body.error, /Identitätshinweis erforderlich/);
+  assert.equal(searchCalls, 0);
+});
+
+test("first-name search returns distinct selectable name candidates without summarizing them together", async (t) => {
+  const originalFetch = global.fetch;
+  const originalKey = process.env.EXA_API_KEY;
+  process.env.EXA_API_KEY = "local-mock-key";
+  let searchCalls = 0;
+  let summaryCalls = 0;
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (url.endsWith("/search")) {
+      searchCalls++;
+      const results = [{
+        url: "https://www.linkedin.com/in/olivia-braun",
+        title: "Olivia Braun | LinkedIn",
+        highlights: ["Olivia Braun studied at Alstergymnasium Henstedt-Ulzburg and shares public project updates."],
+        score: 0.9,
+      }, {
+        url: "https://www.linkedin.com/in/olivia-brandt",
+        title: "Olivia Brandt | LinkedIn",
+        highlights: ["Olivia Brandt attended Alstergymnasium in Henstedt-Ulzburg and works on public education projects."],
+        score: 0.8,
+      }];
+      return Response.json({ results: body.includeDomains?.includes("linkedin.com") ? results : results.slice(0, 1) });
+    }
+    if (url.endsWith("/contents")) {
+      summaryCalls++;
+      return Response.json({ results: [] });
+    }
+    throw new Error("Unexpected fetch URL: " + url);
+  };
+  t.after(() => {
+    global.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = originalKey;
+  });
+
+  const response = {
+    statusCode: 0,
+    headers: {},
+    setHeader(key, value) { this.headers[key] = value; },
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.body = value; return this; },
+  };
+  await handler({ method: "POST", body: { name: "Olivia", context: "Alstergymnasium Henstedt-Ulzburg" } }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.mode, "candidates");
+  assert.deepEqual(response.body.candidates.filter((candidate) => candidate.fullName).map((candidate) => candidate.fullName).sort(), ["Olivia Brandt", "Olivia Braun"]);
+  assert.equal(response.body.identity.status, "ambiguous");
+  assert.equal(summaryCalls, 0);
+  assert.equal(searchCalls, 2);
+});
